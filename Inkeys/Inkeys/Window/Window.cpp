@@ -736,7 +736,9 @@ namespace Inkeys::Window
 
 		[[nodiscard]] bool DispatchWhiteboardClose(HWND hwnd) noexcept
 		{
-			if (!hwnd || Handle(WindowRole::Freeze) != hwnd
+			// 白板的墨迹画布（Drawpad）和任务栏锚点（Freeze）都可能是用户关闭的窗口；
+			// 两者都只能请求离开白板，不能销毁共享窗口或让 Draw3 退出绘制循环。
+			if (!hwnd || (Handle(WindowRole::Freeze) != hwnd && Handle(WindowRole::Drawpad) != hwnd)
 				|| OwnerThreadId(WindowRole::Freeze) != GetCurrentThreadId()) return false;
 			const auto& spec = records_[RoleIndex(WindowRole::Freeze)].activeSpec;
 			// 离场后迟到的 WM_CLOSE 仍须保留共享 owner；不重复请求已结束的白板事务。
@@ -1604,6 +1606,11 @@ namespace Inkeys::Window
 						&& !WhiteboardWindowGroupMinimized() && shellFullscreen_)
 						// 两个可激活白板表面共用一个绝对状态邮箱，WndProc 不等待 Explorer。
 						shellFullscreen_->Invalidate();
+					if (message == WM_CLOSE && role == WindowRole::Drawpad
+						&& WhiteboardWindowMode() && DispatchWhiteboardClose(hwnd))
+						// 关闭白板画布只请求离开白板；不能交给 Draw3 当成宿主退出，
+						// 否则会连带结束整个 Inkeys 进程。
+						return Message::Reply{ Message::Action::Handled, 0 };
 					return callback ? callback(hwnd, message, wParam, lParam) : Message::Reply{};
 				});
 			}
