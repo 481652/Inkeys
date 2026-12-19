@@ -80,6 +80,7 @@ int RunBarBottomDockTests();
 int RunDraw3HapticTests();
 int RunDraw3BridgeTests();
 int RunDraw3ContactInputTests();
+int RunDraw3ShapeRecognitionTests();
 int RunDraw3RtsStartupTests();
 int RunDraw3MouseInputTests();
 int RunSpeedEraserTests();
@@ -1732,6 +1733,8 @@ int RunSettingFontBenchmarkTests();
 
 int main(int argc, char** argv)
 {
+	if (argc == 2 && std::string_view(argv[1]) == "--shape-recognition-only")
+		return RunDraw3ShapeRecognitionTests();
 	// 主栏/分页与设置窗口的 Pointer 路由均为无窗口测试，可单独复跑。
 	if (argc == 2 && std::string_view(argv[1]) == "--ui-pointer-only")
 		return RunUiPointerTests() + RunSettingPointerInputTests();
@@ -1934,6 +1937,7 @@ int main(int argc, char** argv)
 	failureCount += RunDraw3HapticTests();
 	failureCount += RunDraw3BridgeTests();
 	failureCount += RunDraw3ContactInputTests();
+	failureCount += RunDraw3ShapeRecognitionTests();
 	failureCount += RunDraw3RtsStartupTests();
 	failureCount += RunDraw3MouseInputTests();
 	failureCount += RunUpdateSecurityTests();

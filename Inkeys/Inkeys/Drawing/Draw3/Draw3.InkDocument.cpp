@@ -58,8 +58,9 @@ namespace Inkeys::Drawing::Draw3
 
 	InkStroke::InkStroke(StoredInkStyle style,
 		std::vector<StoredInkPoint> points, std::optional<size_t> debugTailSegmentStart,
-		std::optional<draw3::shapes::ShapeObject> shape)
-		: style_(style), points_(std::move(points)), shape_(std::move(shape))
+		std::optional<draw3::shapes::ShapeObject> shape, bool renderOnlyWhenLatest) noexcept
+		: style_(style), points_(std::move(points)), shape_(std::move(shape)),
+		renderOnlyWhenLatest_(renderOnlyWhenLatest)
 	{
 		// 旧图形只在首次物化时生成身份；复制快照和撤销恢复保留同一个对象。
 		if (!shape_ && IsStoredShapeType(style_.inkType) && points_.size() == 2)
@@ -108,6 +109,12 @@ namespace Inkeys::Drawing::Draw3
 			debugTailSegmentStart_ = debugTailSegmentStart;
 	}
 
+	InkStroke::InkStroke(StoredInkStyle style,
+		std::vector<StoredInkPoint> points, std::optional<size_t> debugTailSegmentStart,
+		bool renderOnlyWhenLatest) noexcept
+		: InkStroke(style, std::move(points), debugTailSegmentStart,
+			std::nullopt, renderOnlyWhenLatest) {}
+
 	std::optional<size_t> InkStroke::DebugTailSegmentStart() const noexcept
 	{
 		return debugTailSegmentStart_;
@@ -131,6 +138,16 @@ namespace Inkeys::Drawing::Draw3
 	std::span<const StoredInkPoint> InkStroke::Points() const noexcept
 	{
 		return { points_.data(), points_.size() };
+	}
+
+	bool InkStroke::RenderOnlyWhenLatest() const noexcept
+	{
+		return renderOnlyWhenLatest_;
+	}
+
+	void InkStroke::SetRenderOnlyWhenLatest(bool enabled) noexcept
+	{
+		renderOnlyWhenLatest_ = enabled;
 	}
 
 	bool InkStroke::IsValid() const noexcept
@@ -214,6 +231,21 @@ namespace Inkeys::Drawing::Draw3
 		if (!draw3::shapes::ApplyCommand(command, candidate) || !candidate) return false;
 		return ReplaceStroke(index, InkStroke({StoredInkType::Shape, candidate->style.strokeRgb,
 			candidate->style.strokeOpacity, 0}, {}, std::nullopt, std::move(candidate)));
+	}
+
+	bool InkCanvas::SetStrokeRenderOnlyWhenLatest(
+		size_t strokeIndex, bool enabled) noexcept
+	{
+		if (strokeIndex >= strokes_.size()) return false;
+		strokes_[strokeIndex].SetRenderOnlyWhenLatest(enabled);
+		return true;
+	}
+
+	bool InkCanvas::RollbackLastStroke(size_t expectedIndex) noexcept
+	{
+		if (strokes_.empty() || expectedIndex + 1 != strokes_.size()) return false;
+		strokes_.pop_back();
+		return true;
 	}
 
 	void InkCanvas::ClearStrokes() noexcept

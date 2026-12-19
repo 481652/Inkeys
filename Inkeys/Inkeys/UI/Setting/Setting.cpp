@@ -2728,6 +2728,10 @@ SettingSessionCoroutine RunSettingSession()
 				bool CanvasPanConsoleOutput = Inkeys::config.Experimental.Inkeys3.ConsoleOutput.CanvasPan;
 				bool ContactAreaConsoleOutput = Inkeys::config.Experimental.Inkeys3.ConsoleOutput.ContactArea;
 				bool InputTraceConsoleOutput = Inkeys::config.Experimental.Inkeys3.ConsoleOutput.InputTrace;
+			#ifndef IDT_RELEASE
+				bool ShapeRecognitionConsoleOutput =
+					Inkeys::config.Experimental.Inkeys3.ConsoleOutput.ShapeRecognition;
+			#endif
 			}Inkeys3;
 		}Experimental;
 
@@ -5653,6 +5657,12 @@ SettingSessionCoroutine RunSettingSession()
 					consoleToggle("##console-input-trace", IA(I18nKey.SettingsUI.Experimental.ConsoleOutput.InputTrace.N).c_str(),
 						IA(I18nKey.SettingsUI.Experimental.ConsoleOutput.InputTrace.E).c_str(),
 						Experimental.Inkeys3.InputTraceConsoleOutput, Inkeys::config.Experimental.Inkeys3.ConsoleOutput.InputTrace);
+				#ifndef IDT_RELEASE
+					consoleToggle("##console-shape-recognition", "图形识别数据集输出",
+						"下次启动时向控制台输出图形识别采样与判定指标。",
+						Experimental.Inkeys3.ShapeRecognitionConsoleOutput,
+						Inkeys::config.Experimental.Inkeys3.ConsoleOutput.ShapeRecognition);
+				#endif
 #if defined(DRAW3_RTS_DIAGNOSTICS)
 					const auto diagnosticText = [](const char* format, auto... values)
 					{

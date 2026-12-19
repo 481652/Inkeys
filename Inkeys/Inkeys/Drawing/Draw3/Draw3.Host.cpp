@@ -3719,6 +3719,11 @@ namespace Inkeys::Drawing::Draw3
 		bool inputInitialized = false;
 		try
 		{
+		#if defined(DRAW3_RTS_DIAGNOSTICS)
+			// 窗口光标与唯一 RTS producer 共享同一显式诊断状态。
+			window.SetRtsTraceEnabled(startOptions.enableRtsTrace);
+			stylus.SetRtsTraceEnabled(startOptions.enableRtsTrace);
+		#endif
 			bool triedRts = false;
 			const auto addFallback = [&](InputFallback reason) noexcept
 			{

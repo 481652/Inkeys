@@ -22,10 +22,13 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <windows.h>
 
 module Inkeys.Drawing.Draw3.diagnostics;
+
+import Inkeys.Drawing.Draw3.shape_recognition;
 
 namespace Inkeys::Drawing::Draw3
 {

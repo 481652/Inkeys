@@ -57,6 +57,10 @@ License: MIT
 Copyright: Copyright (c) 2007-2010 Baptiste Lepilleur and The JsonCpp Authors
 Usage: vcpkg
 
+Component: OpenCV (https://opencv.org/)
+License: Apache License 2.0
+Copyright / Notes: Copyright (C) 2000-2026 OpenCV contributors
+
 Component: openssl/openssl (https://github.com/openssl/openssl)
 License: Apache-2.0
 Copyright: The license text contains no copyright line.

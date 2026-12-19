@@ -48,6 +48,7 @@ import Inkeys.UI.StartupPreview;
 import Inkeys.Startup.Progress;
 import Inkeys.Drawing.Draw3.contact_measurement;
 import Inkeys.Drawing.Draw3.diagnostics;
+import Inkeys.Drawing.Draw3.shape_recognition;
 import Inkeys.Drawing.Draw3.drawing_controller;
 import Inkeys.Drawing.Draw3.graphics_initialization;
 import Inkeys.Drawing.Draw3.renderer;
@@ -112,7 +113,9 @@ int RunShapeCoreTests();
 
 #include <atomic>
 #include <lm.h>
+#include <mutex>
 #include <shellscalingapi.h>
+#include <shellapi.h>
 #include <shlobj.h>
 
 import Inkeys.UI.StartupPlacement;
@@ -143,6 +146,53 @@ namespace
 	Inkeys::Display::Subscription displaySubscription;
 	std::atomic_bool startupPreviewManualDelayRequested = false;
 	constexpr LONGLONG kMaximumUpdateInstructionBytes = 64LL * 1024LL;
+
+#ifndef IDT_RELEASE
+	bool HasCommandLineSwitch(const wchar_t* first, const wchar_t* second) noexcept
+	{
+		int argumentCount = 0;
+		LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
+		if (!arguments) return false;
+		bool found = false;
+		for (int index = 1; index < argumentCount && !found; ++index)
+		{
+			found = CompareStringOrdinal(arguments[index], -1, first, -1, TRUE) == CSTR_EQUAL ||
+				CompareStringOrdinal(arguments[index], -1, second, -1, TRUE) == CSTR_EQUAL;
+		}
+		LocalFree(arguments);
+		return found;
+	}
+
+	// 图形识别数据集与 RTS trace 使用独立标准输出；只在没有被重定向时创建控制台。
+	void InitializeDebugConsole()
+	{
+		static std::once_flag consoleOnce;
+		std::call_once(consoleOnce, []
+			{
+				const HANDLE outputHandle = GetStdHandle(STD_OUTPUT_HANDLE);
+				const HANDLE errorHandle = GetStdHandle(STD_ERROR_HANDLE);
+				const auto isRedirected = [](HANDLE handle)
+					{
+						if (!handle || handle == INVALID_HANDLE_VALUE) return false;
+						const DWORD type = GetFileType(handle);
+						return type == FILE_TYPE_DISK || type == FILE_TYPE_PIPE;
+					};
+				const bool outputRedirected = isRedirected(outputHandle);
+				const bool errorRedirected = isRedirected(errorHandle);
+				if (!outputRedirected || !errorRedirected)
+				{
+					AllocConsole();
+					FILE* fp = nullptr;
+					if (outputRedirected) SetStdHandle(STD_OUTPUT_HANDLE, outputHandle);
+					else freopen_s(&fp, "CONOUT$", "w", stdout);
+					if (errorRedirected) SetStdHandle(STD_ERROR_HANDLE, errorHandle);
+					else freopen_s(&fp, "CONOUT$", "w", stderr);
+					freopen_s(&fp, "CONIN$", "r", stdin);
+				}
+			});
+	}
+
+#endif
 
 	[[nodiscard]] HMODULE LoadSystemLibrary(const wchar_t* fileName) noexcept
 	{
@@ -2398,6 +2448,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPWSTR lpC
 	Inkeys::Drawing::Draw3::DiagnosticOutput::Session draw3DiagnosticOutput;
 	bool pptComConsoleOutputEnabled = false;
 	bool draw3ConsoleOutputEnabled = false;
+	bool shapeRecognitionConsoleOutputEnabled = false;
+#ifndef IDT_RELEASE
+	const bool rtsTraceCommandLineEnabled = HasCommandLineSwitch(
+		L"-rts-trace", L"--rts-trace");
+#else
+	const bool rtsTraceCommandLineEnabled = false;
+#endif
 	bool touchAreaConsoleOutputEnabled = false;
 	bool cursorConsoleOutputEnabled = false;
 	bool canvasPanConsoleOutputEnabled = false;
@@ -3561,8 +3618,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPWSTR lpC
 			cursorConsoleOutputEnabled =
 				config.Experimental.Inkeys3.ConsoleOutput.Cursor || win7DiagnosticsEnabled;
 			canvasPanConsoleOutputEnabled = config.Experimental.Inkeys3.ConsoleOutput.CanvasPan;
+		#ifndef IDT_RELEASE
+			shapeRecognitionConsoleOutputEnabled =
+				config.Experimental.Inkeys3.ConsoleOutput.ShapeRecognition;
+		#endif
 			Inkeys::Drawing::Draw3::HapticDiagnostics::SetEnabled(
 				config.Experimental.Inkeys3.ConsoleOutput.Haptics);
+			if (draw3ConsoleOutputEnabled || touchAreaConsoleOutputEnabled ||
+				cursorConsoleOutputEnabled || canvasPanConsoleOutputEnabled ||
+				config.Experimental.Inkeys3.ConsoleOutput.ContactArea ||
+				config.Experimental.Inkeys3.ConsoleOutput.InputTrace ||
+				shapeRecognitionConsoleOutputEnabled ||
+				Inkeys::Drawing::Draw3::HapticDiagnostics::Enabled() || rtsTraceCommandLineEnabled)
 			{
 				// 8 个调试开关不再分配控制台，改为日志调试通道；须在设备初始化前设置，避免遗漏显示/EDID 与 TouchAreaDevice 启动信息。
 				using Inkeys::Log::Channel;
@@ -3584,7 +3651,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPWSTR lpC
 				Inkeys::Log::ApplyConfig(static_cast<Inkeys::Log::Threshold>((std::clamp)(logging.Threshold.load(), 0, 4)),
 					logging.RetentionDays.load(), logging.MaxSizeMB.load(), channelMask);
 			}
+			#ifndef IDT_RELEASE
+			// 图形识别数据集与 -rts-trace 使用独立标准输出；保留已重定向的文件/管道。
+			if (shapeRecognitionConsoleOutputEnabled || rtsTraceCommandLineEnabled)
+				InitializeDebugConsole();
+			#endif
 			(void)draw3DiagnosticOutput.Start(Inkeys::Drawing::Draw3::DiagnosticOutput::Mode::Log);
+		#ifndef IDT_RELEASE
+			// 控制台就绪后再输出识别数据集启动标识，保持重定向采集可用。
+			Inkeys::Drawing::Draw3::SetShapeRecognitionDiagnosticsEnabled(
+				shapeRecognitionConsoleOutputEnabled);
+		#endif
 			if (win7DiagnosticsEnabled)
 				Inkeys::Log::Trace(Inkeys::Log::Channel::Draw3, Inkeys::Log::Module::Draw3, Inkeys::Log::Level::Info,
 					"[Draw3Win7Diagnostics] enabled=1 draw3=1 cursor=1");
@@ -4271,6 +4348,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPWSTR lpC
 		draw3StartOptions.whiteboardDefaultTheme = { whiteboardDefault.backgroundRgb,
 			static_cast<Inkeys::Drawing::Draw3::WhiteboardPattern>(whiteboardDefault.pattern) };
 		draw3StartOptions.allowDirectComposition = preferDraw3DirectComposition;
+	#ifndef IDT_RELEASE
+		draw3StartOptions.enableRtsTrace = rtsTraceCommandLineEnabled;
+	#endif
 		draw3StartOptions.preferredPresentationMode = preferredMode;
 		{
 			// 程序目录取不到时只在内存记录，避免拼出盘符根路径。

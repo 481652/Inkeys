@@ -93,13 +93,16 @@ export namespace Inkeys::Drawing::Draw3
 		EraserShape eraserShape = EraserShape::Circle;
 	};
 
-	// 一条不可变的最终墨迹，只保存重放显示所需的数据。
+	// 最终墨迹只保存重放数据；条件渲染标记是独立于 Undo 的持久元数据。
 	class InkStroke
 	{
 	public:
 		InkStroke(StoredInkStyle style, std::vector<StoredInkPoint> points,
 			std::optional<size_t> debugTailSegmentStart = std::nullopt,
-			std::optional<draw3::shapes::ShapeObject> shape = std::nullopt);
+			std::optional<draw3::shapes::ShapeObject> shape = std::nullopt,
+			bool renderOnlyWhenLatest = false) noexcept;
+		InkStroke(StoredInkStyle style, std::vector<StoredInkPoint> points,
+			std::optional<size_t> debugTailSegmentStart, bool renderOnlyWhenLatest) noexcept;
 		// 临时诊断元数据随内存 Stroke 重绘，不写入文档或改变持久样式。
 		std::optional<size_t> DebugTailSegmentStart() const noexcept;
 
@@ -107,6 +110,8 @@ export namespace Inkeys::Drawing::Draw3
 		const std::optional<draw3::shapes::ShapeObject>& Shape() const noexcept;
 		const draw3::shapes::GeometryResult* ShapeGeometry() const noexcept;
 		std::span<const StoredInkPoint> Points() const noexcept;
+		bool RenderOnlyWhenLatest() const noexcept;
+		void SetRenderOnlyWhenLatest(bool enabled) noexcept;
 		bool IsValid() const noexcept;
 
 	private:
@@ -117,6 +122,7 @@ export namespace Inkeys::Drawing::Draw3
 		std::shared_ptr<const draw3::shapes::GeometryResult> shapeGeometry_;
 		bool shapeValid_ = false;
 		bool legacyIdentityFailed_ = false;
+		bool renderOnlyWhenLatest_ = false;
 	};
 
 	class InkCanvas
@@ -135,6 +141,9 @@ export namespace Inkeys::Drawing::Draw3
 		// 同层位替换仅允许同一稳定图形身份；非法候选不改变原项。
 		bool ReplaceStroke(size_t index, InkStroke replacement);
 		bool ReplaceShape(size_t index, const draw3::shapes::ShapeCommand& command);
+		bool SetStrokeRenderOnlyWhenLatest(size_t strokeIndex, bool enabled) noexcept;
+		// 仅供尚未提交 history 的事务回滚，且只能移除刚追加的尾项。
+		bool RollbackLastStroke(size_t expectedIndex) noexcept;
 		// 清空当前 Canvas 的全部最终 Stroke；viewport 保持不变。
 		void ClearStrokes() noexcept;
 

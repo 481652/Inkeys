@@ -3796,6 +3796,8 @@ content.switching=true; // 页码保持不变，等待文字由AssignLoadState�
 				(void)ProcessNativePointer(hwnd,index,message,wParam,lParam,pointer,dispatchedPointer!=nullptr,client.touchRoute);
 				return 0;
 			}
+			// 分页控件窗由 Window 服务统一创建和销毁；忽略外部 WM_CLOSE，避免单个控制窗消失后破坏覆盖层组身份。
+			if (message == WM_CLOSE) return 0;
 			return DefWindowProcW(hwnd, message, wParam, lParam);
 		}
 

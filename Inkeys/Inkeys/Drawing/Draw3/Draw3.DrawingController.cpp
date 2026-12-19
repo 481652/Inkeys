@@ -85,6 +85,7 @@ import Inkeys.Drawing.Draw3.haptic_feedback;
 import Inkeys.Drawing.Draw3.pen_cursor;
 import Inkeys.Drawing.Draw3.canvas_debug;
 import Inkeys.Drawing.Draw3.dirty_region;
+import Inkeys.Drawing.Draw3.shape_recognition;
 
 namespace Inkeys::Drawing::Draw3
 {
@@ -524,11 +525,41 @@ namespace Inkeys::Drawing::Draw3
 			return pageIndex;
 		}
 
+		void NormalizeSignedTiles(std::vector<SignedTileCoordinate>& tiles)
+		{
+			std::sort(tiles.begin(), tiles.end());
+			tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
+		}
+
+		std::vector<SignedTileCoordinate> CollectVisibilityDeltaTiles(
+			const CanvasRuntimeHistory& before,
+			const CanvasRuntimeHistory& after,
+			std::span<const SignedTileCoordinate> requiredTiles)
+		{
+			std::vector<SignedTileCoordinate> tiles(
+				requiredTiles.begin(), requiredTiles.end());
+			const std::span<const RenderItemState> beforeItems = before.Items();
+			const std::span<const RenderItemState> afterItems = after.Items();
+			const size_t count = (std::min)(beforeItems.size(), afterItems.size());
+			for (size_t index = 0; index < count; ++index)
+			{
+				if (beforeItems[index].visible == afterItems[index].visible) continue;
+				tiles.insert(tiles.end(), beforeItems[index].compositionTiles.begin(),
+					beforeItems[index].compositionTiles.end());
+				tiles.insert(tiles.end(), afterItems[index].compositionTiles.begin(),
+					afterItems[index].compositionTiles.end());
+			}
+			NormalizeSignedTiles(tiles);
+			return tiles;
+		}
+
 		struct ClearRedoContinuation;
 
 		struct CanvasPageRuntimeState
 		{
 			CanvasRuntimeHistory history;
+			std::array<ShapeStrokeProvenance, 6> shapeRecognitionProvenance = {};
+			std::size_t shapeRecognitionProvenanceCount = 0;
 			draw3::shapes::RevisionAllocator shapeRevisionAllocator;
 			std::vector<CanvasOperation> operations;
 			std::vector<uint64_t> appendOperationSequences;
@@ -6133,6 +6164,35 @@ namespace Inkeys::Drawing::Draw3
 			return stroke.IsValid() ? std::optional<InkStroke>(std::move(stroke)) : std::nullopt;
 		}
 
+		bool SolidifyLatestConditionalGroup(InkCanvas& canvas,
+			CanvasRuntimeHistory& history)
+		{
+			const std::optional<RenderItemId> latest = history.LastVisibleItem();
+			const RenderItemState* latestItem = latest ? history.Find(*latest) : nullptr;
+			if (!latestItem || !latestItem->renderOnlyWhenLatest) return true;
+			const std::vector<RenderItemId> cleared =
+				history.ClearLatestConditionalGroup();
+			if (cleared.empty()) return false;
+			size_t synchronizedCount = 0;
+			for (RenderItemId id : cleared)
+			{
+				const RenderItemState* item = history.Find(id);
+				if (!item || !canvas.SetStrokeRenderOnlyWhenLatest(
+					item->strokeIndex, false)) break;
+				++synchronizedCount;
+			}
+			if (synchronizedCount == cleared.size()) return true;
+
+			// 文档与 sidecar 必须一起回滚，避免条件标记只存在于一侧。
+			for (size_t index = 0; index < synchronizedCount; ++index)
+			{
+				const RenderItemState* item = history.Find(cleared[index]);
+				if (item) canvas.SetStrokeRenderOnlyWhenLatest(item->strokeIndex, true);
+			}
+			(void)history.SetRenderOnlyWhenLatest(cleared, true);
+			return false;
+		}
+
 		enum class StoredStrokeCommitMode { NormalUp, Fatal };
 		struct StoredStrokeCpuCommit
 		{
@@ -6224,6 +6284,19 @@ namespace Inkeys::Drawing::Draw3
 			}
 			else strokeIndex = canvas->AppendStroke(std::move(*finalizedStroke));
 			if (!strokeIndex) return reject("canvas_append");
+			// 统一 CPU 提交入口先固化识别原稿，正常抬笔和故障封口都保留新分支内容。
+			bool conditionalGroupSolidified = false;
+			try
+			{
+				conditionalGroupSolidified =
+					SolidifyLatestConditionalGroup(*canvas, pageRuntime.history);
+			}
+			catch (...) {}
+			if (!conditionalGroupSolidified)
+			{
+				(void)canvas->RollbackLastStroke(*strokeIndex);
+				return reject("conditional_group");
+			}
 			pageRuntime.history.DiscardRedoBranch();
 			// CPU 追加已创建新分支；后续 history/GPU 失败也不能复活旧 Clear 重做。
 			pageRuntime.clearRedoAvailable = false;
@@ -6246,6 +6319,22 @@ namespace Inkeys::Drawing::Draw3
 				pageRuntime.rasterState = afterState;
 				pageRuntime.clearRedoAvailable = false;
 			}
+			// 只旁挂最近六笔的来源快照，不写入文档，也不保留 contact 指针。
+			if (pageRuntime.shapeRecognitionProvenanceCount == pageRuntime.shapeRecognitionProvenance.size())
+			{
+				std::move(pageRuntime.shapeRecognitionProvenance.begin() + 1,
+					pageRuntime.shapeRecognitionProvenance.end(), pageRuntime.shapeRecognitionProvenance.begin());
+				--pageRuntime.shapeRecognitionProvenanceCount;
+			}
+			auto scale = CaptureShapeRecognitionScale(runtime.speedEraserDisplayScale,
+				runtime.handle.record->DownSnapshot().source);
+			if (mode != StoredStrokeCommitMode::NormalUp ||
+				runtime.handle.record->DownSnapshot().source != runtime.lastInputSnapshot.source)
+			{
+				scale.context.physicalScaleTrusted = false;
+				scale.context.scaleFallbackReason = CV::ShapeScaleFallbackReason::SourceChanged;
+			}
+			pageRuntime.shapeRecognitionProvenance[pageRuntime.shapeRecognitionProvenanceCount++] = { *renderItem, scale };
 			return StoredStrokeCpuCommit{ *strokeIndex, *renderItem,
 				beforeState, afterState };
 		}
@@ -23927,6 +24016,7 @@ namespace Inkeys::Drawing::Draw3
 		TouchContactRegistry touchContacts;
 		std::vector<CanvasGestureContactRuntime> gestureContacts;
 		gestureContacts.reserve(kPreheatedStrokeCount);
+		ShapeRecognitionTriggerLatch shapeRecognitionTrigger;
 		CanvasPanInput canvasPan(gestureContacts, input_);
 		canvasPan.BindTouchpad(window_);
 		bool publishedDrawingActivity = false;
@@ -25445,6 +25535,8 @@ namespace Inkeys::Drawing::Draw3
 					selectedToolSupportsOverride);
 				const bool rightEraser=deviceType==InputDeviceType::MouseRight && selectedToolSupportsOverride && !window_.SelectionMode();
 				const DrawingTool tool = (invertedEraser || rightEraser) ? DrawingTool::Eraser : batchTool;
+				if (tool != DrawingTool::Pen && tool != DrawingTool::HardPen)
+					shapeRecognitionTrigger.Invalidate();
 				if (tool == DrawingTool::Laser && (downTool != DrawingTool::Laser ||
 					window_.SelectionMode() || !prepareLaserSelectionResources()))
 				{
@@ -27946,6 +28038,7 @@ namespace Inkeys::Drawing::Draw3
 		{
 			// 统一权威安装入口也覆盖异步load，不能复用旧页的对象修订缓存或编辑会话。
 			// 换页、恢复、撤回清空等都从这里走：上一页清空留下的碎裂过渡立即作废（本函数随后整屏重画）。
+			shapeRecognitionTrigger.Invalidate();
 			cancelCanvasClearCrumble();
 			if (endCanvasFocus) endCanvasFocus(CanvasFocusEndReason::PageSwitch,frameDirty);
 			++shapeUi.documentGeneration; renderer_.ClearShapeRenderCache();
@@ -29313,6 +29406,275 @@ namespace Inkeys::Drawing::Draw3
 			return changed;
 		};
 
+		auto applyShapeCorrection = [&](ShapeCorrectionPlan plan,
+			DirtyRegion& frameDirty, bool diagnosticsEnabled) -> bool
+		{
+			const auto requestAuthoritativeRecovery = [&]()
+			{
+				viewportVisibleClear = false;
+				viewportRefreshPending = true;
+			};
+			if (!document_ || currentPageIndex_ >= pageRuntimeStates.size() ||
+				plan.sourceItems.empty() || !plan.replacement.IsValid() ||
+				plan.replacement.Style().inkType != StoredInkType::OutlineRectangle)
+				return false;
+			if (shapeUi.focus.Active() || shapeUi.editor.object || shapeUi.construction)
+				return false;
+			InkPage* page = document_->PageAt(currentPageIndex_);
+			InkCanvas* canvas = page
+				? page->FindCanvas(kDefaultDeviceKey) : nullptr;
+			if (!page || !canvas) return false;
+			CanvasPageRuntimeState& runtime = pageRuntimeStates[currentPageIndex_];
+			if (runtime.history.LastVisibleItem() != plan.sourceItems.back() ||
+				runtime.history.Items().size() != runtime.beforeStates.size() ||
+				runtime.beforeStates.size() != runtime.afterStates.size()) return false;
+
+			std::vector<size_t> sourceStrokeIndices;
+			std::optional<CanvasRuntimeHistory> historyPreview;
+			std::optional<RenderItemId> correctionId;
+			const RenderItemState* correctionItem = nullptr;
+			std::vector<SignedTileCoordinate> affectedTiles;
+			const size_t replacementStrokeIndex = canvas->Strokes().size();
+			const size_t replacementItemIndex = runtime.history.Items().size();
+			try
+			{
+				sourceStrokeIndices.reserve(plan.sourceItems.size());
+				const std::span<const InkStroke> strokes = canvas->Strokes();
+				for (RenderItemId id : plan.sourceItems)
+				{
+					const RenderItemState* item = runtime.history.Find(id);
+					if (!item || !item->active || !item->visible ||
+						item->renderOnlyWhenLatest || item->strokeIndex >= strokes.size() ||
+						strokes[item->strokeIndex].Style().inkType != StoredInkType::Pen ||
+						strokes[item->strokeIndex].RenderOnlyWhenLatest()) return false;
+					sourceStrokeIndices.push_back(item->strokeIndex);
+				}
+				historyPreview.emplace(runtime.history);
+				if (!historyPreview->SetRenderOnlyWhenLatest(plan.sourceItems, true))
+					return false;
+				correctionId = historyPreview->AppendStroke(
+					replacementStrokeIndex, plan.footprint, true, false);
+				if (!correctionId || correctionId->index != replacementItemIndex)
+					return false;
+				correctionItem = historyPreview->Find(*correctionId);
+				if (!correctionItem) return false;
+				affectedTiles = CollectVisibilityDeltaTiles(runtime.history,
+					*historyPreview, correctionItem->compositionTiles);
+				runtime.beforeStates.reserve(replacementItemIndex + 1);
+				runtime.afterStates.reserve(replacementItemIndex + 1);
+				if (runtime.operationsInitialized)
+					runtime.operations.reserve(runtime.operationCursor + 1);
+				else runtime.appendOperationSequences.reserve(replacementItemIndex + 1);
+			}
+			catch (...)
+			{
+				if (diagnosticsEnabled)
+					std::cout << "[ShapeRecognition] result=failed reason=preview_allocation"
+						<< std::endl;
+				return false;
+			}
+
+			const InkRasterStateToken beforeState = runtime.rasterState;
+			const InkRasterStateToken afterState = allocateRasterStateToken();
+			const HistoryCanvasIdentity canvasIdentity = {
+				page->PageGuid(), kDefaultDeviceKey };
+			const InkHistoryRasterKey rasterKey = currentRasterKey();
+			const WindowSize size = window_.Size();
+			const InkViewport viewport = canvas->Viewport();
+			const auto metricsBeforeCorrection = metricsState_
+				? metricsSignature(size.width, size.height) : ContentMetricRasterSignature{};
+			std::optional<size_t> appendedStroke;
+			try
+			{
+				appendedStroke = canvas->AppendStroke(std::move(plan.replacement));
+			}
+			catch (...)
+			{
+				if (diagnosticsEnabled)
+					std::cout << "[ShapeRecognition] result=failed reason=document_append"
+						<< std::endl;
+				return false;
+			}
+			if (!appendedStroke || *appendedStroke != replacementStrokeIndex)
+			{
+				if (appendedStroke) (void)canvas->RollbackLastStroke(*appendedStroke);
+				return false;
+			}
+			runtime.beforeStates.push_back(beforeState);
+			runtime.afterStates.push_back(afterState);
+
+			const HotPreimageCapturePlan preimagePlan = PlanHotPreimageCapture(
+				correctionItem->undoTiles, viewport, size.width, size.height);
+			const HotPreimageCaptureResult preimageCapture =
+				historyGpuCache.CapturePreimage({
+					canvasIdentity, *correctionId, rasterKey, beforeState, afterState,
+					preimagePlan
+				});
+			const CompositionRestoreRequest request = {
+				canvasIdentity, rasterKey, canvas, &*historyPreview,
+				affectedTiles, historyPreview->Items().size(),
+				viewport.x, viewport.y, size.width, size.height, true
+			};
+			// 识别修正同样更新权威 L2，沿用普通撤销/重做的诊断连续性。
+			if (metricsState_) metricsState_->BeginLocalWrite(metricsBeforeCorrection);
+			const bool metricsAttempt = metricsState_ ? metricsState_->BeginRasterAttempt() : false;
+			const CompositionRestoreResult restored =
+				historyGpuCache.RestoreComposition(request);
+			if (metricsState_) metricsState_->RasterReturned(metricsAttempt,
+				restored.path != CompositionRestorePath::Failed, !IsEmptyRect(restored.dirty));
+			const auto restoreOriginalTiles = [&]()
+			{
+				const CompositionRestoreRequest rollbackRequest = {
+					canvasIdentity, rasterKey, canvas, &runtime.history,
+					affectedTiles, runtime.history.Items().size(),
+					viewport.x, viewport.y, size.width, size.height, true
+				};
+				const bool rollbackAttempt = metricsState_ ? metricsState_->BeginRasterAttempt() : false;
+				const auto rollback = historyGpuCache.RestoreComposition(rollbackRequest);
+				if (metricsState_) metricsState_->RasterReturned(rollbackAttempt,
+					rollback.path != CompositionRestorePath::Failed, !IsEmptyRect(rollback.dirty));
+				return rollback;
+			};
+			const auto discardStagedCorrection = [&]()
+			{
+				runtime.beforeStates.pop_back();
+				runtime.afterStates.pop_back();
+				return canvas->RollbackLastStroke(replacementStrokeIndex);
+			};
+			if (restored.path == CompositionRestorePath::Failed)
+			{
+				if (preimageCapture.status == HotPreimageCaptureStatus::Captured)
+					historyGpuCache.CancelPreimage(preimageCapture.ticket);
+				const CompositionRestoreResult rollback = restoreOriginalTiles();
+				const bool documentRolledBack = discardStagedCorrection();
+				renderer_.ClearOperatorLayerContent(renderer_.layerL1);
+				renderer_.ClearOperatorLayerContent(renderer_.layerL0);
+				frameDirty.Add(restored.region);
+				frameDirty.Add(restored.dirty);
+				frameDirty.Add(rollback.region);
+				frameDirty.Add(rollback.dirty);
+				if (rollback.path == CompositionRestorePath::Failed || !documentRolledBack)
+					requestAuthoritativeRecovery();
+				if (diagnosticsEnabled)
+					std::cout << "[ShapeRecognition] result=failed reason=restore rollback=" <<
+						CompositionRestorePathName(rollback.path) << std::endl;
+				return false;
+			}
+
+			size_t metadataCount = 0;
+			for (size_t strokeIndex : sourceStrokeIndices)
+			{
+				if (!canvas->SetStrokeRenderOnlyWhenLatest(strokeIndex, true)) break;
+				++metadataCount;
+			}
+			if (metadataCount != sourceStrokeIndices.size())
+			{
+				for (size_t index = 0; index < metadataCount; ++index)
+					canvas->SetStrokeRenderOnlyWhenLatest(sourceStrokeIndices[index], false);
+				if (preimageCapture.status == HotPreimageCaptureStatus::Captured)
+					historyGpuCache.CancelPreimage(preimageCapture.ticket);
+				const CompositionRestoreResult rollback = restoreOriginalTiles();
+				const bool documentRolledBack = discardStagedCorrection();
+				frameDirty.Add(restored.region);
+				frameDirty.Add(restored.dirty);
+				frameDirty.Add(rollback.region);
+				frameDirty.Add(rollback.dirty);
+				if (rollback.path == CompositionRestorePath::Failed || !documentRolledBack)
+					requestAuthoritativeRecovery();
+				return false;
+			}
+
+			runtime.history = std::move(*historyPreview);
+			runtime.rasterState = afterState;
+			runtime.clearRedoAvailable = false;
+			runtime.clearRedoContinuation.reset();
+			runtime.intervalLoadPending = false;
+			RecordRuntimeAppend(runtime, *correctionId);
+			markPresentationMutation();
+			publishCurrentPageContent();
+			bool hotCaptured = false;
+			if (preimageCapture.status == HotPreimageCaptureStatus::Captured)
+			{
+				hotCaptured = historyGpuCache.CommitPreimage(preimageCapture.ticket);
+				if (!hotCaptured)
+					historyGpuCache.CancelPreimage(preimageCapture.ticket);
+			}
+			renderer_.ClearOperatorLayerContent(renderer_.layerL1);
+			renderer_.ClearOperatorLayerContent(renderer_.layerL0);
+			frameDirty.Add(restored.region);
+			frameDirty.Add(restored.dirty);
+			markTilesReady(affectedTiles);
+			viewportVisibleClear = CanvasVisibleClarityAfterAuthoritativeWrite(
+				viewportVisibleClear, true);
+			if (metricsState_)
+			{
+				metricsState_->PruneStored(*canvas, runtime);
+				metricsState_->CompleteLocalWrite(metricsBeforeCorrection,
+					metricsSignature(size.width, size.height), true);
+				metricsState_->InvalidateLiveRasters();
+				metricsState_->renderAttempt = true;
+			}
+			if (diagnosticsEnabled)
+				std::cout << "[ShapeRecognition] page=" << (currentPageIndex_ + 1) <<
+					" item=" << correctionId->index << " confidence=" << plan.confidence <<
+					" path=" << CompositionRestorePathName(restored.path) <<
+					" hot_captured=" << (hotCaptured ? "true" : "false") << std::endl;
+			return true;
+		};
+
+		auto attemptPendingShapeRecognition = [&](bool navigationActive,
+			DirtyRegion& frameDirty) -> bool
+		{
+			if (!shapeRecognitionTrigger.Pending()) return false;
+			if (!document_ || currentPageIndex_ >= pageRuntimeStates.size())
+			{
+				shapeRecognitionTrigger.Invalidate();
+				return false;
+			}
+			if (shapeUi.focus.Active() || shapeUi.editor.object || shapeUi.construction ||
+				!shapeDeferredCommands.empty())
+			{
+				shapeRecognitionTrigger.Invalidate();
+				return false;
+			}
+			InkPage* page = document_->PageAt(currentPageIndex_);
+			InkCanvas* canvas = page
+				? page->FindCanvas(kDefaultDeviceKey) : nullptr;
+			if (!page || !canvas)
+			{
+				shapeRecognitionTrigger.Invalidate();
+				return false;
+			}
+			const bool reconnectPending = std::any_of(active.begin(), active.end(),
+				[](const RuntimeStroke* runtime)
+				{
+					return runtime && runtime->awaitingReconnect;
+				});
+			const ShapeRecognitionIdleState idleState = {
+				HasPhysicalContact(active), !gestureContacts.empty(), reconnectPending,
+				navigationActive, input_.HasPendingWork() || window_.HasPendingCanvasCommand()
+			};
+			CanvasPageRuntimeState& runtime = pageRuntimeStates[currentPageIndex_];
+			if (!shapeRecognitionTrigger.ConsumeIfReady(
+				page->PageGuid(), runtime.history.Revision(), idleState)) return false;
+
+			const bool diagnosticsEnabled = ShapeRecognitionDiagnosticsEnabled();
+			std::optional<ShapeRecognitionDatasetDiagnostics> diagnostics;
+			if (diagnosticsEnabled) diagnostics.emplace();
+			// 识别消费实时显示尺度；物理标尺再逐笔核对来源及显示代次。
+			const auto recognitionScale = CaptureShapeRecognitionScale(
+				window_.SpeedEraserDisplayScaleSnapshot(), {});
+			std::optional<ShapeCorrectionPlan> plan = BuildShapeCorrectionPlan(
+				*canvas, runtime.history, recognitionScale,
+				{ runtime.shapeRecognitionProvenance.data(), runtime.shapeRecognitionProvenanceCount },
+				diagnostics ? &*diagnostics : nullptr);
+			if (diagnostics)
+				WriteShapeRecognitionDatasetDiagnostics(*diagnostics);
+			if (!plan) return false;
+			return applyShapeCorrection(
+				std::move(*plan), frameDirty, diagnosticsEnabled);
+		};
+
 		auto undoCurrentPage = [&](DirtyRegion& frameDirty, const HistoryCommandTrace& trace) -> bool
 		{
 			const auto requestAuthoritativeRecovery = [&]()
@@ -29506,7 +29868,29 @@ namespace Inkeys::Drawing::Draw3
 			const InkRasterStateToken beforeState = runtime.rasterState;
 			const InkRasterStateToken afterState = hasShapeEdits ? allocateRasterStateToken() : runtime.afterStates[itemId->index];
 
-			const std::vector<SignedTileCoordinate> affectedTiles = item->compositionTiles;
+			std::optional<CanvasRuntimeHistory> conditionalPreview;
+			const std::optional<RenderItemId> currentActive = runtime.history.LastVisibleItem();
+			const RenderItemState* currentActiveItem = currentActive
+				? runtime.history.Find(*currentActive) : nullptr;
+			if (!item->renderOnlyWhenLatest && currentActiveItem &&
+				currentActiveItem->renderOnlyWhenLatest)
+			{
+				try
+				{
+					conditionalPreview.emplace(runtime.history);
+					if (!conditionalPreview->RedoLastUndone(*itemId))
+						conditionalPreview.reset();
+				}
+				catch (...)
+				{
+					std::cout << "[Redo] result=failed reason=preview_allocation" << std::endl;
+					return false;
+				}
+			}
+			const std::vector<SignedTileCoordinate> affectedTiles = conditionalPreview
+				? CollectVisibilityDeltaTiles(runtime.history, *conditionalPreview,
+					item->compositionTiles)
+				: item->compositionTiles;
 			const std::vector<SignedTileCoordinate> undoTiles = item->undoTiles;
 			const HistoryCanvasIdentity canvasIdentity = {
 				page->PageGuid(), kDefaultDeviceKey };
@@ -29539,6 +29923,83 @@ namespace Inkeys::Drawing::Draw3
 			const char* basePath = "trusted_l2";
 			const auto metricsBeforeRedo = metricsState_ ? metricsSignature(size.width, size.height) : ContentMetricRasterSignature{};
 			if (metricsState_) metricsState_->BeginLocalWrite(metricsBeforeRedo);
+			if (conditionalPreview)
+			{
+				const HotPreimageCapturePlan conditionalPreimagePlan =
+					PlanHotPreimageCapture(undoTiles, viewport, size.width, size.height);
+				const HotPreimageCaptureResult preimageCapture =
+					historyGpuCache.CapturePreimage({
+						canvasIdentity, *itemId, rasterKey, beforeState, afterState,
+						conditionalPreimagePlan
+					});
+				const CompositionRestoreRequest request = {
+					canvasIdentity, rasterKey, canvas, &*conditionalPreview,
+					affectedTiles, conditionalPreview->Items().size(),
+					viewport.x, viewport.y, size.width, size.height, true
+				};
+				const bool metricsAttempt = metricsState_ ? metricsState_->BeginRasterAttempt() : false;
+				const CompositionRestoreResult restored =
+					historyGpuCache.RestoreComposition(request);
+				if (metricsState_) metricsState_->RasterReturned(metricsAttempt,
+					restored.path != CompositionRestorePath::Failed, !IsEmptyRect(restored.dirty));
+				frameDirty.Add(restored.region);
+				frameDirty.Add(restored.dirty);
+				if (restored.path == CompositionRestorePath::Failed)
+				{
+					if (preimageCapture.status == HotPreimageCaptureStatus::Captured)
+						historyGpuCache.CancelPreimage(preimageCapture.ticket);
+					const CompositionRestoreResult rollback = restoreHiddenTiles();
+					frameDirty.Add(rollback.region);
+					frameDirty.Add(rollback.dirty);
+					if (rollback.path == CompositionRestorePath::Failed)
+						requestAuthoritativeRecovery();
+					recordHistoryFailure(trace, true, false);
+					return false;
+				}
+				runtime.history = std::move(*conditionalPreview);
+				runtime.rasterState = afterState;
+				runtime.beforeStates[itemId->index] = beforeState;
+				runtime.afterStates[itemId->index] = afterState;
+				++runtime.operationCursor;
+				bool hotRearmed = false;
+				if (preimageCapture.status == HotPreimageCaptureStatus::Captured)
+				{
+					hotRearmed = historyGpuCache.CommitPreimage(preimageCapture.ticket);
+					if (!hotRearmed)
+						historyGpuCache.CancelPreimage(preimageCapture.ticket);
+				}
+				if (trace.Collect())
+				{
+					const double cpuMs = trace.Elapsed();
+					const RenderItemState* restoredItem = runtime.history.Find(*itemId);
+					const auto footprint = MeasureHistoryOperationFootprint(
+						restoredItem ? *restoredItem : *item, viewport,
+						size.width, size.height, restored.region.Rects());
+					const HistoryOperationDomains domains{ 0, footprint.written, footprint.offscreen };
+					const size_t hotRemaining = trace.log ?
+						historyGpuCache.ConsecutiveHotDepth(canvasIdentity, rasterKey, runtime.rasterState) : 0;
+					recordHistoryCommit(trace, true, false, domains, cpuMs, hotRemaining, hotRearmed);
+				}
+				renderer_.ClearOperatorLayerContent(renderer_.layerL1);
+				renderer_.ClearOperatorLayerContent(renderer_.layerL0);
+				markTilesReady(affectedTiles);
+				viewportVisibleClear = CanvasVisibleClarityAfterAuthoritativeWrite(
+					viewportVisibleClear, true);
+				if (metricsState_)
+				{
+					metricsState_->PruneStored(*canvas, runtime);
+					metricsState_->CompleteLocalWrite(metricsBeforeRedo,
+						metricsSignature(size.width, size.height), true);
+					metricsState_->InvalidateLiveRasters();
+					metricsState_->renderAttempt = true;
+				}
+				DiagnosticOutput::Line() << "[Redo] page=" << (currentPageIndex_ + 1) <<
+					" item=" << itemId->index << " path=conditional_restore base=" <<
+					CompositionRestorePathName(restored.path) << " hot_rearmed=" <<
+					(hotRearmed ? "true" : "false") << " redo_remaining=" <<
+					runtime.history.RedoDepth() << std::endl;
+				return true;
+			}
 			if (!tileReadiness.AllReadyFor(rasterKey))
 			{
 				// 写前补齐（C2a S5）：重做是在上层叠画一项，先把它下方与前像要复制的缺失块
@@ -30147,6 +30608,16 @@ namespace Inkeys::Drawing::Draw3
 				}
 				if (command.explicitRecoveryRetry && (!observer_.recoveryRetryAllowed ||
 					!observer_.recoveryRetryAllowed(observer_.context, command.recoveryRevision))) continue;
+				{
+					// 异步保存完成不修改画布；仅加载或用户命令取消待识别抬笔。
+					const bool sceneDeclaration = (command.type == CanvasCommandType::SetWorkspace ||
+						command.type == CanvasCommandType::SetPresentationTarget) &&
+						!ShapeCommandChangesScene(command, activeWorkspace, currentPageIndex_, activePresentationTarget);
+					if (!sceneDeclaration &&
+						command.type != CanvasCommandType::DesktopPersistenceCompleted &&
+						command.type != CanvasCommandType::PresentationPersistenceCompleted)
+						shapeRecognitionTrigger.Invalidate();
+				}
 				if (command.type == CanvasCommandType::SetPresentationTarget || command.type == CanvasCommandType::SetWorkspace)
 				{
 					const auto next = recoveryForCommand(command);
@@ -32193,6 +32664,8 @@ namespace Inkeys::Drawing::Draw3
 				!debugProbeContacts.empty() ||
 				viewportRefreshPending || viewportRecoveryPending || pageOverviewDisplay.progressive ||
 				!panOverviewDisplay.fading.empty();
+			(void)attemptPendingShapeRecognition(navigationActive, frameRegion);
+			const bool recognitionPending = shapeRecognitionTrigger.Pending();
 			const bool postStopFrame = panCachePhase == PanCachePhase::AtRest;
 			// Stop/终态可能发生在帧初计时器判定之后，进入等待前同步释放。
 			timerPeriod.SetSelectionMode(SelectionReleasesTimerPeriod(window_.SelectionMode(), canvasPan.Active(), laserVisible()));
@@ -32218,7 +32691,8 @@ namespace Inkeys::Drawing::Draw3
 					finishPanGestureFrame(nowMs, nowMs - frameStartMs);
 				}
 			};
-			const bool idleForCache = active.empty() && !navigationActive && !forceFullPresent && !drawingCursorRequested &&
+			const bool idleForCache = active.empty() && !navigationActive && !recognitionPending &&
+				!forceFullPresent && !drawingCursorRequested &&
 				!speedEraserHoverAnimating && !laserAnimationActive && !particleAnimationActive &&
 				pendingLaserParticles.empty() && frameRegion.Empty();
 			// 静止帧也先提交 ULW 的尾帧，再开始后台 GPU 工作。
@@ -33315,6 +33789,7 @@ namespace Inkeys::Drawing::Draw3
 					}
 					// 新模板的点击/零面积 Up 是正常取消，既不写历史也不触发完成回调。
 					if (runtime->shape.generic && !runtime->shape.object) runtime->cancelled = true;
+					if (runtime->cancelled) shapeRecognitionTrigger.Invalidate();
 					if (!runtime->cancelled)
 					{
 						const double completedTipTaperSeconds = runtime->tool == DrawingTool::Pen
@@ -33322,10 +33797,12 @@ namespace Inkeys::Drawing::Draw3
 						const auto metricsBeforeWrite = metricsState_ ? metricsSignature(size.width, size.height) : ContentMetricRasterSignature{};
 						const uint64_t overviewPreviousStamp = currentPageIndex_ < pageRuntimeStates.size()
 							? pageRuntimeStates[currentPageIndex_].history.ContentStamp() : 0;
+						const char* commitFailureReason = nullptr;
 						const auto committed = document_
 							? CommitRuntimeStoredStrokeCpu(*runtime, *document_, pageRuntimeStates,
 								currentPageIndex_, completedTipTaperSeconds,
-								StoredStrokeCommitMode::NormalUp, allocateRasterStateToken)
+								StoredStrokeCommitMode::NormalUp, allocateRasterStateToken,
+								&commitFailureReason)
 							: std::nullopt;
 						publishPenDiagnostics(*runtime, runtime->rebuildPoints);
 						if (committed)
@@ -33617,13 +34094,18 @@ namespace Inkeys::Drawing::Draw3
 										(currentPageIndex_ + 1) << " item=" << strokeIndex <<
 										std::endl;
 								}
+								if (storedStroke.Style().inkType == StoredInkType::Pen)
+									shapeRecognitionTrigger.Arm(
+										page->PageGuid(), pageRuntime.history.Revision());
+								else shapeRecognitionTrigger.Invalidate();
 							}
 						}
 						else
 						{
+							shapeRecognitionTrigger.Invalidate();
 							if (metricsState_) metricsState_->Invalidate(MetricKey(runtime->handle), ContentMetricInvalidationReason::ContentSuperseded);
-							DiagnosticOutput::Line(DiagnosticOutput::OutError) << "Failed to append completed stroke to the current ink canvas."
-								<< std::endl;
+							DiagnosticOutput::Line(DiagnosticOutput::OutError) << "Failed to append completed stroke to the current ink canvas: reason="
+								<< (commitFailureReason ? commitFailureReason : "unknown") << std::endl;
 						}
 					}
 					allEndedRegionallyHandled &= pixelFree || regionalClearSucceeded;

@@ -83,7 +83,7 @@
       <ModuleDependenciesFile>$(IntDir)</ModuleDependenciesFile>
       <ModuleOutputFile>$(IntDir)</ModuleOutputFile>
       <AdditionalBMIDirectories>$(IntDir);%(AdditionalBMIDirectories)</AdditionalBMIDirectories>
-      <AdditionalIncludeDirectories>$(ProjectDir)..\Inkeys\additional;$(ProjectDir)..\Inkeys\additional\imgui;$(VcpkgInstalledDir)$(VcpkgTriplet)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\Inkeys\additional;$(ProjectDir)..\Inkeys\additional\imgui;$(VcpkgInstalledDir)$(VcpkgTriplet)\include\opencv4;$(VcpkgInstalledDir)$(VcpkgTriplet)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -187,6 +187,10 @@
 	<ClCompile Include="..\Inkeys\Inkeys\Drawing\Draw3\Draw3.CanvasNavigation.cppm" />
 	<ClCompile Include="..\Inkeys\Inkeys\Drawing\Draw3\Draw3.PenCursor.cpp" />
 	<ClCompile Include="..\Inkeys\Inkeys\Drawing\Draw3\Draw3.PenCursor.cppm" />
+	<ClCompile Include="..\Inkeys\Inkeys\CV\ShapeRecognition.cpp" />
+	<ClCompile Include="..\Inkeys\Inkeys\CV\ShapeRecognition.cppm" />
+	<ClCompile Include="..\Inkeys\Inkeys\Drawing\Draw3\Draw3.ShapeRecognition.cpp" />
+	<ClCompile Include="..\Inkeys\Inkeys\Drawing\Draw3\Draw3.ShapeRecognition.cppm" />
     <ClCompile Include="..\Inkeys\Inkeys\Graphics\Surface.cpp" />
 	<ClCompile Include="..\Inkeys\Inkeys\Message\Message.cpp" />
 	<ClCompile Include="..\Inkeys\Inkeys\Message\Message.cppm" />
@@ -273,6 +277,7 @@
 	  <PreprocessorDefinitions>DRAW3_HAPTIC_TESTING;%(PreprocessorDefinitions)</PreprocessorDefinitions>
 	</ClCompile>
 	<ClCompile Include="draw3_contact_tests.cpp" />
+	<ClCompile Include="draw3_shape_recognition_tests.cpp" />
 	<ClCompile Include="draw3_rts_startup_tests.cpp" />
 	<ClCompile Include="draw3_mouse_input_tests.cpp" />
 	<ClCompile Include="update_security_tests.cpp" />

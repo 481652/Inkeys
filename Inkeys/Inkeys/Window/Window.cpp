@@ -2404,12 +2404,29 @@ namespace Inkeys::Window
 			GroupSnapshot snapshot;
 			for (std::size_t i = 0; i < GroupRoles.size(); ++i)
 			{
-				snapshot.windows[i] = Handle(GroupRoles[i]);
-				snapshot.generations[i] = snapshot.windows[i]
-					? records_[RoleIndex(GroupRoles[i])].generation.load(std::memory_order_acquire) : 0;
+				const HWND hwnd = Handle(GroupRoles[i]);
+				// 已被系统或外部消息销毁的附属窗不再作为组身份的一部分，避免一个失效控制窗拖垮整组置顶/切换。
+				if (hwnd && IsWindow(hwnd))
+				{
+					snapshot.windows[i] = hwnd;
+					snapshot.generations[i] = records_[RoleIndex(GroupRoles[i])].generation.load(std::memory_order_acquire);
+				}
+				else
+				{
+					snapshot.windows[i] = nullptr;
+					snapshot.generations[i] = 0;
+				}
 			}
-			snapshot.windows[9] = setting;
-			snapshot.generations[9] = setting ? records_[RoleIndex(WindowRole::Setting)].generation.load(std::memory_order_acquire) : 0;
+			if (setting && IsWindow(setting))
+			{
+				snapshot.windows[9] = setting;
+				snapshot.generations[9] = records_[RoleIndex(WindowRole::Setting)].generation.load(std::memory_order_acquire);
+			}
+			else
+			{
+				snapshot.windows[9] = nullptr;
+				snapshot.generations[9] = 0;
+			}
 			struct Enumeration
 			{
 				GroupSnapshot& snapshot;
@@ -2490,9 +2507,13 @@ namespace Inkeys::Window
 		[[nodiscard]] bool GroupIdentityCurrent(const GroupSnapshot& identity) const noexcept
 		{
 			for (std::size_t i = 0; i < GroupRoles.size(); ++i)
-				if (identity.windows[i] != Handle(GroupRoles[i]) || (identity.windows[i] &&
-					(identity.generations[i] != records_[RoleIndex(GroupRoles[i])].generation.load(std::memory_order_acquire)
-						|| !IsWindow(identity.windows[i])))) return false;
+			{
+				const HWND current = Handle(GroupRoles[i]);
+				const HWND live = current && IsWindow(current) ? current : nullptr;
+				if (identity.windows[i] != live) return false;
+				if (live && identity.generations[i] !=
+					records_[RoleIndex(GroupRoles[i])].generation.load(std::memory_order_acquire)) return false;
+			}
 			return true;
 		}
 
@@ -2519,9 +2540,11 @@ namespace Inkeys::Window
 					for (std::size_t i = 0; i < GroupRoles.size(); ++i)
 					{
 						if (!identity.windows[i] && survivingOnly) continue;
-						if (service.Handle(GroupRoles[i]) != identity.windows[i]) return false;
-						if (identity.windows[i] && (!IsWindow(identity.windows[i]) || identity.generations[i] !=
-							service.records_[RoleIndex(GroupRoles[i])].generation.load(std::memory_order_acquire))) return false;
+						const HWND current = service.Handle(GroupRoles[i]);
+						const HWND live = current && IsWindow(current) ? current : nullptr;
+						if (live != identity.windows[i]) return false;
+						if (identity.windows[i] && identity.generations[i] !=
+							service.records_[RoleIndex(GroupRoles[i])].generation.load(std::memory_order_acquire)) return false;
 					}
 					return true;
 				}
@@ -2583,105 +2606,94 @@ namespace Inkeys::Window
 				&& (!command || CommandCurrent(*command));
 		}
 
+		void ReportRootRaise(const char* trigger, HWND root, bool topmost, bool succeeded, DWORD error) noexcept
+		{
+			if (topmostRefreshSuspended_.load(std::memory_order_acquire)) return;
+			if (succeeded)
+			{
+				if (!rootRaiseFailureActive_) return;
+				rootRaiseFailureActive_ = false;
+			}
+			else
+			{
+				if (rootRaiseFailureActive_ && rootRaiseFailureError_ == error) return;
+				rootRaiseFailureActive_ = true;
+				rootRaiseFailureError_ = error;
+			}
+			wchar_t diagnostic[384]{};
+			swprintf_s(diagnostic,
+				L"[WindowTopmost] result=%hs trigger=%hs env=%s root=0x%llX topmost=%d error=%lu flags=0x%X\n",
+				succeeded ? "recovered" : "failed", trigger,
+				WhiteboardWindowMode() ? L"whiteboard" : L"overlay",
+				static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(root)),
+				topmost ? 1 : 0, error,
+				static_cast<unsigned>(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE));
+			WriteWindowDiagnostic(diagnostic, false,
+				succeeded ? Inkeys::Log::Level::Info : Inkeys::Log::Level::Warn);
+		}
+
+		// 只对当前环境根调用一次置顶切换，由 Win32 带动整棵 owned 树；不做全局 Z 序读回。
+		[[nodiscard]] bool RaiseOverlayRoot(const Command* command, const char* trigger) noexcept
+		{
+			if (topmostRefreshSuspended_.load(std::memory_order_acquire)) return true;
+			if (command && !CommandCurrent(*command)) { SetLastError(ERROR_CANCELLED); return false; }
+			const HWND root = OverlayRoot();
+			if (!root || !IsWindow(root))
+			{
+				const DWORD error = ERROR_INVALID_WINDOW_HANDLE;
+				SetLastError(error);
+				ReportRootRaise(trigger, root,
+					overlayTopmost_.load(std::memory_order_acquire) && !WhiteboardWindowMode(), false, error);
+				return false;
+			}
+			const bool topmost = overlayTopmost_.load(std::memory_order_acquire) && !WhiteboardWindowMode();
+			constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+			SetLastError(ERROR_SUCCESS);
+			const BOOL raised = SetWindowPos(root, topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+				0, 0, 0, 0, flags);
+			DWORD error = raised ? ERROR_SUCCESS : GetLastError();
+			if (!raised && error == ERROR_SUCCESS) error = ERROR_GEN_FAILURE;
+			ReportRootRaise(trigger, root, topmost, raised != FALSE, error);
+			if (!raised)
+			{
+				SetLastError(error);
+				return false;
+			}
+			if (command && !CommandCurrent(*command)) { SetLastError(ERROR_CANCELLED); return false; }
+			ApplyOverlayFullscreen(root);
+			(void)PlaceSelectionOverlayBelowBar(command);
+			return !command || CommandCurrent(*command);
+		}
+
 		[[nodiscard]] bool CommitOverlayGroupPolicy(const Command* command = nullptr, HWND promoted = nullptr)
 		{
 			if (topmostRefreshSuspended_.load(std::memory_order_acquire)) return true;
-			const HWND root = OverlayRoot();
-			if (!root) return false;
-			// mode=false 的离场及重入也只交接物理政策，不依赖前台许可或全局连续性。
-			const bool succeeded = Detail::CommitOverlayGroupPolicy([this] { return CaptureGroupZOrder(); },
-				[this, command](const GroupSnapshot& identity, const Detail::PptZOrder& order)
-				{ return ReconcileRelativeOverlayGroup(identity, order, command); },
-				[this, root] { ApplyOverlayFullscreen(root); },
-				[this, command] { return !command || CommandCurrent(*command); }, promoted);
-			return topmostRefreshSuspended_.load(std::memory_order_acquire)
-				|| (succeeded && PlaceSelectionOverlayBelowBar(command));
+			if (promoted) return RefreshOverlayGroup(command, promoted);
+			return RaiseOverlayRoot(command, "Policy");
 		}
 
 		[[nodiscard]] bool RefreshOverlayGroup(const Command* command = nullptr, HWND promoted = nullptr)
 		{
 			if (topmostRefreshSuspended_.load(std::memory_order_acquire)) return true;
-			if (WhiteboardWindowMode()) return CommitOverlayGroupPolicy(command, promoted);
-			const auto current = [&] { return !command || CommandCurrent(*command); };
-			const bool topmost = overlayTopmost_.load(std::memory_order_acquire) && !WhiteboardWindowMode();
-			const HWND root = OverlayRoot();
-			const auto before = CaptureGroupZOrder();
-			if (!before || !root || !current() || (promoted && !before->windows[8])) return false;
-			std::array<HWND, 4> ppt{};
-			std::size_t count = 0;
-			for (std::size_t i = 4; i < 8; ++i) if (before->windows[i]) ppt[count++] = before->windows[i];
-			std::sort(ppt.begin(), ppt.begin() + count, [&](HWND left, HWND right)
-				{
-					std::size_t a = 0, b = 0;
-					for (std::size_t i = 4; i < 8; ++i) { if (before->windows[i] == left) a = i; if (before->windows[i] == right) b = i; }
-					return before->ordinal[a] < before->ordinal[b];
-				});
+			if (command && !CommandCurrent(*command)) { SetLastError(ERROR_CANCELLED); return false; }
 			if (promoted)
-				for (std::size_t i = 0; i < count; ++i) if (ppt[i] == promoted)
-				{
-					std::rotate(ppt.begin(), ppt.begin() + i, ppt.begin() + i + 1);
-					break;
-				}
-			const auto expected = ExpectedGroupOwners(*before);
-			constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-			// 原生写入可能同步重入；每个改变层级的调用前都复查暂停状态。
-			// 两种 band 都核验完整基础组；失败只进行有限轮次，不转成正常态忙循环。
-			for (unsigned attempt = 0; attempt < 2 && current(); ++attempt)
 			{
-				for (std::size_t i = 0; i < GroupRoles.size(); ++i)
+				if (!IsWindow(promoted)) { SetLastError(ERROR_INVALID_WINDOW_HANDLE); return false; }
+				const HWND bar = Handle(WindowRole::Bar);
+				if (bar && IsWindow(bar))
 				{
-					const HWND member = before->windows[i];
-					if (!member) continue;
-					if (!current() || member != Handle(GroupRoles[i]) || !IsWindow(member)
-						|| before->generations[i] != records_[RoleIndex(GroupRoles[i])].generation.load(std::memory_order_acquire)) return false;
-					if (GetWindow(member, GW_OWNER) != expected[i])
+					constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+					SetLastError(ERROR_SUCCESS);
+					if (!SetWindowPos(promoted, bar, 0, 0, 0, 0, flags))
 					{
-						SetLastError(ERROR_SUCCESS);
-						if (topmostRefreshSuspended_.load(std::memory_order_acquire)) return true;
-						if (!SetWindowLongPtrW(member, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(expected[i]))
-							&& GetLastError() != ERROR_SUCCESS) return false;
-						if (!current() || GetWindow(member, GW_OWNER) != expected[i]) return false;
+						const DWORD error = GetLastError();
+						SetLastError(error ? error : ERROR_GEN_FAILURE);
+						return false;
 					}
 				}
-				if (!current()) return false;
-				if (topmostRefreshSuspended_.load(std::memory_order_acquire)) return true;
-				if (!SetWindowPos(root, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, flags)) return false;
-				if (!current()) return false;
-				if (((GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) != topmost)
-				{
-					if (topmostRefreshSuspended_.load(std::memory_order_acquire)) return true;
-					if (!SetWindowPos(root, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, flags | SWP_NOOWNERZORDER)) return false;
-				}
-				std::array<HWND, 9> order{ before->windows[0], before->windows[1], before->windows[2], before->windows[3] };
-				for (std::size_t i = 0; i < count; ++i) order[4 + i] = ppt[count - i - 1];
-				order[8] = before->windows[8];
-				for (const HWND member : order)
-				{
-					if (!member) continue;
-					if (!current()) return false;
-					if (member != root && ((GetWindowLongPtrW(member, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) != topmost)
-					{
-						if (topmostRefreshSuspended_.load(std::memory_order_acquire)) return true;
-						if (!SetWindowPos(member, root, 0, 0, 0, 0, flags | SWP_NOOWNERZORDER)) return false;
-					}
-					// 保留 Win32 对合法 owned Setting/辅助窗的传播合同，不统一禁止 owner 联动。
-					if (!current()) return false;
-					if (topmostRefreshSuspended_.load(std::memory_order_acquire)) return true;
-					if (!SetWindowPos(member, HWND_TOP, 0, 0, 0, 0, flags)) return false;
-				}
-				if (topmostRefreshSuspended_.load(std::memory_order_acquire)) return true;
-				const auto after = CaptureGroupZOrder();
-				bool ordered = after && GroupMatches(*after, topmost);
-				for (std::size_t i = 1; ordered && i < count; ++i)
-				{
-					std::size_t a = 0, b = 0;
-					for (std::size_t j = 4; j < 8; ++j) { if (after->windows[j] == ppt[i-1]) a = j; if (after->windows[j] == ppt[i]) b = j; }
-					ordered = after->Above(a, b);
-				}
-				if (ordered && current()) { ApplyOverlayFullscreen(root); return PlaceSelectionOverlayBelowBar(command); }
+				return !command || CommandCurrent(*command);
 			}
-			SetLastError(ERROR_GEN_FAILURE);
-			return false;
+			return RaiseOverlayRoot(command, "Refresh");
 		}
 
 		[[nodiscard]] static bool ReadCanvasRegion(HWND hwnd, Detail::CanvasRegion& region) noexcept
@@ -3258,11 +3270,7 @@ namespace Inkeys::Window
 		[[nodiscard]] bool WorkspaceNativePolicyMatches(const WorkspaceWindowPrepared& prepared) const noexcept
 		{
 			if (WhiteboardWindowMode() != prepared.policy.whiteboard || canvasPolicyDirty_) return false;
-			const bool expectedTopmost = !prepared.policy.whiteboard;
-			const auto group = CaptureGroupZOrder();
-			if (!group || !group->Matches(ExpectedGroupOwners(*group), expectedTopmost, false)) return false;
-			for (std::size_t i = 4; i < 8; ++i)
-				if (group->windows[i] && group->windows[8] && !group->Above(8, i)) return false;
+			// 置顶与兄弟序由根窗置顶/周期刷新维护，不能把瞬态 Z 序读回当成工作区切换失败条件。
 			for (const auto role : {WindowRole::Freeze, WindowRole::Drawpad})
 			{
 				const auto desired = ResolveOverlayActivationStyle(role, prepared.policy.whiteboard
@@ -3362,7 +3370,10 @@ namespace Inkeys::Window
 				bool ApplyBand()
 				{
 					owner.overlayTopmost_.store(!command.workspacePolicy.whiteboard, std::memory_order_release);
-					return owner.ReconcileRelativeOverlayGroup(identity, Detail::CapturePptZOrder(identity), &command);
+					if (owner.topmostRefreshSuspended_.load(std::memory_order_acquire)) return Current();
+					// 根置顶失败只记录并由周期刷新重试；工作区切换不因层级读回被阻塞。
+					(void)owner.RaiseOverlayRoot(&command, "Workspace");
+					return Current();
 				}
 				bool BlockInput() { return owner.WorkspaceInput(command, true, [this] { return Current(); }); }
 				bool CapturePrepared()
@@ -3611,7 +3622,7 @@ namespace Inkeys::Window
 				if (native.region && alive(native)) records_[RoleIndex(native.role)].canvasPolicy.applied = native.applied;
 				if (restored) { records_[RoleIndex(native.role)].activationStyleFramePending = false; records_[RoleIndex(native.role)].clickThroughFramePending = false; }
 			}
-			if (!ReconcileRelativeOverlayGroup(identity, Detail::CapturePptZOrder(identity), nullptr, true)) restored = false;
+			if (!RaiseOverlayRoot(nullptr, "Recovery")) restored = false;
 			if (!restored) return false;
 			for (const auto& native : snapshot.windows)
 			{
@@ -3632,16 +3643,10 @@ namespace Inkeys::Window
 		[[nodiscard]] bool RestoreZOrderSnapshot(const CommandSnapshot& snapshot, CommandType type)
 		{
 			if (!snapshot.zOrder || shutdownRequested_.load(std::memory_order_acquire)) return false;
-			const auto actual = CaptureGroupZOrder();
-			if (!actual) return false;
 			if (type == CommandType::SetOverlayTopmost) overlayTopmost_.store(snapshot.topmost, std::memory_order_release);
 			if (type == CommandType::SetOverlayFullscreen) overlayFullscreen_.store(snapshot.fullscreen, std::memory_order_release);
-			const auto identity = Detail::RetainSurvivingZOrder(*snapshot.zOrder, *actual,
-				ExpectedGroupOwners(*snapshot.zOrder));
-			// identity 保留请求前的 ordinal；不能从部分失败后的现场重新取 PPT 兄弟序。
-			const auto order = Detail::CapturePptZOrder(identity);
-			// 回滚使用当前物理身份，不受原请求已过期的 Current guard 阻止；保留失败回执。
-			if (!ReconcileRelativeOverlayGroup(identity, order, nullptr, true)) return false;
+			// 回滚只恢复根窗 band，不再按旧 ordinal 重排兄弟窗或做层级读回。
+			if (!RaiseOverlayRoot(nullptr, "Recovery")) return false;
 			ApplyOverlayFullscreen(OverlayRoot());
 			return true;
 		}
@@ -4970,6 +4975,8 @@ namespace Inkeys::Window
 		std::array<std::array<bool, RoleCount>, CommandCount>
 			commandFailureActive_{};
 			std::atomic_bool overlayTopmost_ = true;
+			bool rootRaiseFailureActive_ = false; // 仅 overlay owner thread 使用。
+			DWORD rootRaiseFailureError_ = ERROR_SUCCESS;
 			std::mutex topmostObserverMutex_;
 			std::condition_variable topmostObserverCondition_;
 			std::function<void()> topmostRefreshObserver_;
